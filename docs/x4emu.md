@@ -108,7 +108,7 @@ rotated on it.
 
 | Command | Arguments | `--json` object |
 |---|---|---|
-| `run` | `--flash F` (16 MB, from `tools/mkflash.py`), `--sd IMG` (power-of-two size), `--efuse F`, `--panel ssd1677\|uc8179\|uc8279`, `--fast-epd` (2 ms refreshes instead of the device's 40/1326/483 ms), `--gdb` (start halted on `:1234`), `--boot-hold-power [MS]` (hold the power button from reset, see below), `--deterministic` (guest time follows the instruction count and the RTC starts from a fixed epoch, see below), `--trace-epd F`, `--trace-i2c F`, `--rtc-offset MIN` (minutes east of UTC the RTC chip starts at; default: what the image's firmware keeps there, see below), `--icount N` (QEMU's `-icount` value, e.g. `shift=2,sleep=off`, see below), `--no-usb-host`, `--machine M`, `--debug D`, `--dry-run`, plus any extra QEMU arguments | `{"name", "pid", "status", "console", "boot_hold_power_ms"}` (`null` without the flag; 3000 for the bare flag, the bound of its hold) plus, with the flag, `"boot_hold_held_ms"` (guest ms the button was down) and `"boot_hold_preflight"` (bare flag: whether the preflight line was seen; `null` with an explicit MS); with `--dry-run` `{"name", "dry_run": true, "cmd": [...], "boot_hold_power_ms"}` |
+| `run` | `--flash F` (16 MB, from `tools/mkflash.py`), `--sd IMG` (power-of-two size), `--efuse F`, `--panel ssd1677\|uc8179\|uc8279`, `--fast-epd` (2 ms refreshes instead of the device's 40/1326/483 ms), `--gdb` (start halted on `:1234`), `--boot-hold-power [MS]` (hold the power button from reset, see below), `--deterministic` (guest time follows the instruction count and the RTC starts from a fixed epoch, see below), `--trace-epd F`, `--trace-i2c F`, `--rtc-offset MIN` (minutes east of UTC the RTC chip starts at; default: what the image's firmware keeps there, see below), `--icount N` (QEMU's `-icount` value, e.g. `shift=2,sleep=off`, see below), `--no-usb-host`, `--net` (attach QEMU user-mode networking to the `x4pro-net` NIC; needs a `tools/netpatch.py`-patched Licorice 26121904 image, see below), `--machine M`, `--debug D`, `--dry-run`, plus any extra QEMU arguments | `{"name", "pid", "status", "console", "boot_hold_power_ms"}` (`null` without the flag; 3000 for the bare flag, the bound of its hold) plus, with the flag, `"boot_hold_held_ms"` (guest ms the button was down) and `"boot_hold_preflight"` (bare flag: whether the preflight line was seen; `null` with an explicit MS); with `--dry-run` `{"name", "dry_run": true, "cmd": [...], "boot_hold_power_ms"}` |
 | `stop` | — | `{"name", "pid", "stopped", "running": false}` (`stopped: false` when it was not running) |
 | `reset` | — | `{"name", "reset": true}` |
 | `wake-timer` | — | `{"name", "timer_ms"}`: a deep sleep's armed wake timer fires now, as if its time had passed (the clock chip advances by `timer_ms`); exit 1 when the guest is not in a deep sleep with a timer. Without `--deterministic` the timer also fires by itself after `timer_ms` of host time (`docs/hardware.md`, "Power and sleep") |
@@ -191,6 +191,35 @@ Two limits, both deliberate:
   polls (every 50 ms), so a replayed input lands a few milliseconds after the recorded guest time.
   Record inputs at moments when the firmware is idle (`--quiet 2`, `wait-quiet`) and that slack
   changes nothing; record them mid-repaint and no amount of determinism will help.
+
+#### `run --net` — opt-in Ethernet for XTOS Licorice
+
+`--net` adds `-nic user,model=x4pro-net` to QEMU: QEMU's user-mode (slirp) network behind the
+emulator's `x4pro-net` register-FIFO NIC at 0x600CE000. Without the flag the device is not created
+and the machine is unchanged. The firmware has no driver for this NIC, so boot a scratch copy
+patched by `tools/netpatch.py` (XTOS Licorice 26121904 only; the tool checks `esp_app_desc` and the
+identity string and refuses any other build, and re-seals the ESP checksum and SHA-256):
+
+```
+cp images/device/flash.bin scratch/flash.bin
+.venv/bin/python tools/nvsedit.py scratch/flash.bin redact    # optional: drop credentials from the copy
+.venv/bin/python tools/netpatch.py scratch/flash.bin          # or -o scratch/flash-net.bin
+.venv/bin/python tools/x4emu --name net run --flash scratch/flash.bin \
+    --sd scratch/sd.img --net --boot-hold-power --icount shift=2,sleep=off --fast-epd
+```
+
+The agent (`tools/netagent/`) starts on the first `ctx.net:request` and creates an lwIP Ethernet
+netif with slirp's static address 10.0.2.15/24, gateway 10.0.2.2 and DNS 10.0.2.3. Lua apps then
+reach live HTTP and HTTPS hosts; OPDS Browser has fetched Project Gutenberg's OPDS feed and a live
+basic-auth Calibre-Web catalogue this way. `tests/test_net.py` proves the path from a Lua app to a
+local host HTTP server at `10.0.2.2` through slirp. `tools/netpatch.py --check` reports patched
+(exit 0), unpatched (exit 1) or refused (exit 2).
+
+A patched image still boots without `--net`: the hook checks the NIC's ID, returns when the device
+is absent and runs the original `ctx.net:request` path. `--net` adds no inbound forwarding; for
+custom slirp options pass the NIC yourself after `--` instead of `--net`, e.g.
+`run ... -- -nic user,model=x4pro-net,hostfwd=tcp::8080-:80`. The flag does not emulate WiFi or
+BLE; see `docs/hardware.md`, "Opt-in Ethernet NIC (`x4pro-net`)".
 
 ### Console
 

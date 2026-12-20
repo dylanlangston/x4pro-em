@@ -101,7 +101,10 @@ Debugging a firmware in the emulator (hot-poll lists, TCB walks, register dumps,
 USB mass-storage traffic (the OTG core is modelled in device mode, USB mode comes up and waits; no host sees a
 disk, `docs/usb-otg.md`); WiFi and BLE traffic (the blocks a WiFi start touches are answered, the driver finds
 no air and stops itself about 8 s after `wifi:mode : sta`; Licorice's Bluetooth toggle comes up); RMT, I2S,
-APB_SARADC DMA mode; the GPIO matrix and IO_MUX pulls electrically. Deep sleep is a paused VM and a reset with
+APB_SARADC DMA mode; the GPIO matrix and IO_MUX pulls electrically. Opt-in wired networking is separate:
+`x4emu run --net` with a `tools/netpatch.py`-patched copy of XTOS Licorice 26121904 reaches live hosts
+through the `x4pro-net` NIC and QEMU user-mode networking (`docs/hardware.md`, `tests/test_net.py`).
+Deep sleep is a paused VM and a reset with
 cause 5 (DSLEEP), woken by the power button or a wake timer (host time, or `x4emu wake-timer`; the BM8563 counts
 the time slept); light sleep returns at once; timing is the device's measured BUSY durations, not cycles; the
 two cores keep TSO on any host (`docs/smp.md`).

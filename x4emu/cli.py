@@ -3,7 +3,7 @@
 
   x4emu run --flash flash.bin [--sd sd.img] [--efuse efuse.bin] [--panel ssd1677|uc8179|uc8279]
             [--fast-epd] [--gdb] [--trace-epd FILE] [--trace-i2c FILE] [--no-usb-host]
-            [--icount N] [--deterministic] [--boot-hold-power [MS]] [--dry-run]
+            [--net] [--icount N] [--deterministic] [--boot-hold-power [MS]] [--dry-run]
   x4emu stop | reset | status | state | flash-app [--app APP.bin] [--build DIR]
   x4emu log [--follow] [--since N] | wait-text TEXT [--timeout S] | console-send TEXT
   x4emu screenshot out.png [--diff other.png] | wait-refresh [--count N] | wait-quiet [--seconds S]
@@ -39,7 +39,11 @@ def build_parser():
     p = sp.add_parser('run'); p.add_argument('--flash', required=True); p.add_argument('--sd'); p.add_argument('--efuse')
     p.add_argument('--panel', choices=['ssd1677', 'uc8179', 'uc8279']); p.add_argument('--fast-epd', action='store_true')
     p.add_argument('--gdb', action='store_true'); p.add_argument('--trace-epd'); p.add_argument('--trace-i2c')
-    p.add_argument('--no-usb-host', action='store_true'); p.add_argument('--icount')
+    p.add_argument('--no-usb-host', action='store_true')
+    p.add_argument('--net', action='store_true',
+                   help='attach QEMU user-mode networking (slirp) to the x4pro-net NIC; the firmware '
+                        'needs the agent installed by tools/netpatch.py (docs/x4emu.md)')
+    p.add_argument('--icount')
     p.add_argument('--deterministic', action='store_true',
                    help='guest time follows the instruction count (-icount 3 unless --icount says '
                         'otherwise) and the RTC starts from a fixed epoch, so a replayed script lands '

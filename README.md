@@ -36,6 +36,12 @@ screen, read the console, screenshot the panel, query the whole device as JSON.
   from the SD card with no firmware change, on XTOS Licorice as signed packages `tools/xtapp.py`
   builds. The repo maps that API, measures its limits, and ships status screens and a gamebook toolkit
   (below).
+- **Reach live networks from XTOS Licorice (opt-in).** `tools/netpatch.py` appends a small lwIP
+  Ethernet agent to a scratch copy of the 26121904 build, and `x4emu run --net` attaches QEMU
+  user-mode networking through the emulator's `x4pro-net` NIC. Lua apps' `ctx.net:request` then reaches
+  live HTTP and HTTPS hosts — OPDS Browser fetches Project Gutenberg and Calibre-Web OPDS feeds
+  (`tests/test_net.py` proves the path with a local HTTP server). The patch is build-checked and
+  opt-in; WiFi and BLE remain unmodelled.
 - **Work with the real device safely.** `tools/device.py` backs up, inspects and restores the reader
   over USB, refuses to write anything below the app slots, and checks which slot the bootloader
   really starts before it writes one.
@@ -166,7 +172,8 @@ one place: tests that only repeated another test's walk have been folded into it
 ## What is not emulated
 
 USB mass-storage traffic (the USB OTG core comes up and waits for a computer, but no computer sees the
-disk), WiFi and Bluetooth traffic (the radio comes up, finds no air and stops), cycle timing (refresh
+disk), WiFi and Bluetooth traffic (the radio comes up, finds no air and stops; the opt-in `x4pro-net`
+NIC gives patched XTOS Licorice 26121904 images wired user-mode networking instead), cycle timing (refresh
 times are the device's measured ones; CPU speed is not), the electrical side of the GPIO matrix, RMT and
 I2S. Deep sleep is a paused VM followed by a modelled reset, woken by the power button or a wake timer. The details,
 with what a firmware sees, are in [docs/hardware.md](docs/hardware.md#what-is-not-emulated-how-it-shows-up-for-a-firmware-developer).

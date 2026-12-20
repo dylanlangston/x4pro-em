@@ -292,6 +292,65 @@ Everything else in 0x60000000..0x600d1000 that no model claims is answered by a 
 `state.iolog_hot` (the radio stub's own into `state.rf.hot`), so the register a firmware spins on shows up
 in `x4emu state` without reading the log.
 
+## Opt-in Ethernet NIC (`x4pro-net`) and the Licorice network agent
+
+WiFi is not emulated, but there is an opt-in wired path for XTOS Licorice 26121904: `x4emu run --net`
+adds `-nic user,model=x4pro-net`, which creates the emulator-only `x4pro-net` sysbus device
+(`qemu-patches/0039`). Its 0x100-byte MMIO window sits at **0x600CE000**, over the ESP32-S3
+ASSIST_DEBUG block QEMU does not model; the device is created only when a NIC configuration names
+`model=x4pro-net`, so boots without `--net` are unchanged.
+
+| offset | register | meaning |
+|---|---|---|
+| 0x00 | ID | read-only `0x584E4554` ("XNET"), how the firmware agent detects the device |
+| 0x04 | CTRL | bit 0 guest network-up acknowledgement; bit 1 reset (the agent also uses bit 8 as an init-in-progress guard) |
+| 0x08 | STATUS | bit 0 RX frame ready, bit 2 link up, bit 3 net up, bits 8..15 queued RX count |
+| 0x0c | RX_LEN | length of the head RX frame |
+| 0x10 | RX_DATA | pop the next little-endian 32-bit word; popping past the frame length releases it |
+| 0x14 | RX_DROP | drop the head RX frame |
+| 0x18 | TX_LEN | begin a TX frame of this many bytes |
+| 0x1c | TX_DATA | append up to four little-endian bytes; the final word sends the frame to QEMU's netdev |
+| 0x20 / 0x24 | MAC_LO / MAC_HI | the NIC's MAC (bytes 0..3 and 4..5, from QOM's `macaddr`) |
+| 0x28..0x34 | counters | RX dropped, TX packets, RX packets, TX dropped |
+
+The RX ring holds 32 frames of up to 2048 bytes; `x4pro_net.c` is the QEMU side and attaches to
+normal QEMU netdevs, so `-nic user` provides slirp's user-mode IPv4 network (outbound TCP/UDP and
+DNS, no inbound unless a user passes QEMU's own `hostfwd` option).
+
+**The firmware agent** (`tools/netagent/netagent.c`, a freestanding ~0.8 KB blob) is compiled at
+patch time and appended by `tools/netpatch.py` to the end of the app's IROM segment (load
+`0x42000020`, stock length `0x3e4c10`, end VA `0x423e4c30` in build 26121904; the patched IROM
+segment header length grows and the following segments shift with it, then `stockdev.refresh_image`
+recomputes the ESP checksum and SHA-256). A 14-byte absolute jump replaces the prologue of the C
+function behind `ctx.net:request` at app VA `0x421a1228`; the trampoline saves the original stack
+canary and resumes at `0x421a1237` after calling `agent_hook_c`, so the request path itself still
+runs normally. Every address was located in build 26121904:
+
+- `tools/netpatch.py` checks `esp_app_desc` (`dragon_example` / `0fd85deee-dirty`, ELF sha256
+  `6de3d63cc3875da4b5077f4e387c6636e2fef5f11968ddd52433e033f69eae0a`) and the `XTOS Licorice 26121904`
+  identity string, refuses any other image, and verifies the original hook bytes before patching.
+- On the first request the agent checks `CTRL` (no-op if the NIC is absent, e.g. a patched image
+  booted without `--net`), and initialises the firmware's lwIP: if the tcpip mbox global
+  (`0x3c6fd0e4`) is NULL it calls the firmware's `tcpip_init` (`0x42337d64`); then `netif_add`
+  (`0x423392c4`) with static `10.0.2.15/24`, gateway `10.0.2.2` and `state = NULL` (NULL keeps the
+  firmware's extended netif callback from dereferencing an esp_netif pointer the agent does not
+  have), sets the MAC, MTU 1500, flags, `etharp_output` (`0x423402c4`) and the linkoutput function,
+  and calls `netif_set_default` / `netif_set_up` / `netif_set_link_up`.
+- It writes DNS server `10.0.2.3` to lwIP's `dns_servers[0]` (`0x3c6fd118`), sets the firmware's
+  IP-online byte `0x3fc9cdef` and bit 4 of the status-flags byte `0x3c6efa34`, sets `CTRL` bit 0 and
+  schedules the RX poll with `tcpip_callback` (`0x42337c30`).
+- The poll runs on the lwIP tcpip thread: it pops frames from the RX FIFO into
+  `pbuf_alloc(PBUF_RAW, len, 0x280)` and calls `ethernet_input` (`0x42341440`) directly, then
+  re-arms itself with `sys_timeout` (`0x4233e100`) every 2 ms. `agent_linkoutput` walks the pbuf
+  chain into `TX_LEN` / `TX_DATA`.
+
+**Verified** in the emulator on the 26121904 dump (scratch copies only): plain HTTP to example.com,
+HTTPS to `https://www.gutenberg.org/ebooks.opds/` (status 200, 8630 bytes), and OPDS Browser's live
+basic-auth Calibre-Web catalogue (fetched `/opds` over HTTPS, parsed and displayed the feed);
+`tests/test_net.py` pins the patch, idempotence, refusals and a Lua app fetching from a local host
+HTTP server through `10.0.2.2`. The network agent targets only 26121904; other Licorice builds and
+all 7.x builds are refused by `tools/netpatch.py`. WiFi and BLE remain unmodelled.
+
 ## What is not emulated (how it shows up for a firmware developer)
 
 The short list is in the README; this is the full one, with what a firmware sees.
@@ -306,7 +365,8 @@ The short list is in the README; this is the full one, with what a firmware sees
   RF PLL lock flag and the DC-offset comparator the full PHY calibration polls; section "Analog master"
   above), so ESP-IDF's driver comes up on a cold boot or a wake alike, finds no air and stops itself about
   8 s after `wifi:mode : sta`; nothing enumerates on the network side. The calibration runs and "succeeds"
-  with meaningless results. BLE is untested.
+  with meaningless results. BLE is untested. (The opt-in `x4pro-net` NIC above gives a patched XTOS
+  Licorice 26121904 image a wired Ethernet path over QEMU user-mode networking; it is not WiFi/BLE.)
 - **Grayscale**: LUT refreshes go through a waveform-level model (the UC8279 tables interpreted per
   transition class, a reflectance per pixel, `gray-k` 38 = the rim level measured on a photo of the glass,
   `docs/device/photos/`), the default since 2026-09-07; `-global driver=x4pro.epd,property=waveform-gray,value=off`

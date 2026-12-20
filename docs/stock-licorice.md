@@ -278,6 +278,30 @@ copy has none to convert.
 The Ghidra project: `tools/ghidra_stock.py --version v26110701 analyze` (`images/ghidra/stock-v26110701`,
 17,606 functions).
 
+## 26121904 (2026-12-19): a fourth build
+
+A scratch dump (`images/device/flash.bin`, gitignored, never committed because it holds the owner's
+NVS) is an XTOS Licorice build newer than 26110701; its app0 at 0x10000 boots, while the app1 slot
+holds data (XTSF), not a second app:
+
+| | 26110701 | **26121904** |
+|---|---|---|
+| `esp_app_desc` | `dragon_example` / `0262eae0` | `dragon_example` / `0fd85deee-dirty` |
+| built, IDF | Nov 7 2026 17:15:09, v6.1-dirty | Dec 19 2026 20:42:21, v6.1-dirty |
+| size | 6,137,296 bytes | 7,162,256 bytes, 8 segments (IROM 0x42000020, 0x3e4c10 bytes) |
+| identity strings | `XTOS Licorice 26110701` | `XTOS Licorice 26121904` (`stockver.release_tag` → `v26121904`) |
+| ELF sha256 | 27386d14… | 6de3d63c… |
+
+In the emulator it boots to the Desktop; InkApp lists and launches a signed package placed under
+`/XTApps/<app_id>/app.xtapp`; the console is silent as on the earlier Licorice builds. Its
+`ctx.net:request` reaches live HTTP and HTTPS when a scratch copy is patched by `tools/netpatch.py`
+and booted with `x4emu run --net`: OPDS Browser fetched Project Gutenberg's OPDS feed and a live
+basic-auth Calibre-Web OPDS catalogue, and `tests/test_net.py` covers the path with a local HTTP
+server (`docs/hardware.md`, "Opt-in Ethernet NIC"). The network agent's addresses are specific to
+this build and checked against its ELF hash, so `tools/netpatch.py` refuses every other image;
+`tools/stockver.py`, `stockdev.py` and the golden tests have not been extended to 26121904, and
+`tools/xtapp.py`'s key-address table does not list it (the package test used the shared public key).
+
 ## What the stock tools make of it
 
 `tools/stockver.py identify` refuses it (no `stockver.d` file; project `dragon_example` is none of

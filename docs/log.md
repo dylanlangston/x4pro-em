@@ -1705,3 +1705,44 @@ another's checks. Merged, nothing lost:
 
 Kept on purpose: `test_nvsedit`'s redacted boot (it proves the redacted image, not the boot), the 7.2.4 and
 7.5.4+ Lua-app routes (different firmware paths), the opt-in SMP stress run.
+
+## 2026-12-20 — Opt-in live networking for XTOS Licorice 26121904 (`x4pro-net`)
+
+The scratch dump `images/device/flash.bin` is a newer Licorice build, **XTOS Licorice 26121904**
+(`dragon_example` `0fd85deee-dirty`, Dec 19 2026, ELF sha256 `6de3d63c…`, app0 at 0x10000). It boots
+to the Desktop and launches signed packages under `/XTApps/<app_id>/app.xtapp`, but the firmware has
+no radio traffic, so OPDS Browser could only run against fixtures. Added an opt-in wired path without
+touching the app's WiFi code or the real device:
+
+- **QEMU side:** `qemu-patches/0039` adds `x4pro-net`, a sysbus register-FIFO Ethernet NIC at
+  0x600CE000 (over the unmodelled ASSIST_DEBUG block), created only when a NIC configuration names
+  `model=x4pro-net`. `x4emu run --net` appends `-nic user,model=x4pro-net`; without the flag the
+  machine and QEMU command are unchanged. The NIC carries 32-bit ID/CTRL/STATUS/RX/TX/MAC/counter
+  registers and attaches to normal QEMU netdevs, so `-nic user` supplies slirp.
+- **Firmware side:** `tools/netagent/` is a freestanding ~0.8 KB lwIP Ethernet agent compiled at
+  patch time and appended to the end of the app's IROM segment (0x42000020 + 0x3e4c10, end VA
+  0x423e4c30). A 14-byte absolute jump replaces the prologue of the C function behind
+  `ctx.net:request` (app VA 0x421a1228); the trampoline recreates the original canary load and
+  resumes at 0x421a1237 after calling `agent_hook_c`. `tools/netpatch.py` validates `esp_app_desc`
+  and the identity string, refuses any other build or a modified hook site, re-seals the ESP
+  checksum and SHA-256 with `stockdev.refresh_image`, and is idempotent via an `X4PRO-NET-AGENT-1`
+  marker in the agent.
+- **Debugging the first request:** the first agent build reached `netif_add` and panicked at
+  0x423444ee: the firmware registers an extended netif callback that reads `netif->state + 8` as an
+  esp_netif address struct, and passing a tiny private state made that NULL. Passing `state = NULL`
+  fixes it (the callback skips NULL). Next `tcpip_callback` asserted at lwIP `tcpip.c:318` (invalid
+  mbox): the firmware does not call `tcpip_init` on this path. The agent now calls the firmware's
+  `tcpip_init` (0x42337d64) when the mbox global 0x3c6fd0e4 is NULL, then adds the netif with static
+  slirp addresses 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3 (`dns_servers[0]` 0x3c6fd118), sets
+  the IP-online byte 0x3fc9cdef and bit 4 of the status flags 0x3c6efa34, and starts a 2 ms RX poll
+  with `sys_timeout` on the tcpip thread (calling `ethernet_input` directly). The poll reads RX
+  frames into `pbuf_alloc(PBUF_RAW, len, 0x280)` and `agent_linkoutput` writes pbuf chains to TX.
+- **Verified end to end from Lua:** plain `http://example.com/` (200, 577 bytes), HTTPS
+  `https://www.gutenberg.org/ebooks.opds/` (200, 8630 bytes, parsed Atom feed), and the real OPDS
+  Browser InkApp against a live basic-auth Calibre-Web catalogue (`/opds` over HTTPS, 1911 bytes;
+  the feed and its navigation entries rendered). `tests/test_net.py` adds five fast tests: the
+  `--net` dry-run opt-in, refusal of foreign/junk images, a modified hook site, dynamic agent/hook
+  linking, and a full patched-dump boot whose Lua app fetches from a local HTTP server through
+  slirp's 10.0.2.2 gateway. `docs/x4emu.md`, `docs/hardware.md`, `docs/stock-licorice.md` and the
+  README document the path; `tools/netpatch.py` currently supports only 26121904 and refuses other
+  builds. WiFi/BLE emulation is unchanged.

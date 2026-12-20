@@ -1,0 +1,440 @@
+From 5b73c65f6ed9017368500eec5660164cbc4a0d9b Mon Sep 17 00:00:00 2001
+From: Dylan <dylanlangston@gmail.com>
+Date: Sun, 20 Dec 2026 13:40:55 -0600
+Subject: [PATCH 39/39] xteink-x4pro: opt-in x4pro-net register-FIFO Ethernet
+ NIC
+
+Add an opt-in virtual NIC for the emulator: a sysbus device at 0x600CE000
+with a small 32-bit register FIFO (ID, CTRL, STATUS, RX/TX frames, MAC and
+counters), created only when a NIC configuration names model=x4pro-net.
+The machine maps its MMIO window over the unimplemented ASSIST_DEBUG block.
+Attached to QEMU user-mode networking with -nic user,model=x4pro-net it
+carries Ethernet frames for the firmware-side network agent in
+tools/netagent (installed by tools/netpatch.py).
+---
+ hw/net/meson.build         |   1 +
+ hw/net/x4pro_net.c         | 318 +++++++++++++++++++++++++++++++++++++
+ hw/xtensa/xteink_x4pro.c   |  13 ++
+ include/hw/net/x4pro_net.h |  42 +++++
+ 4 files changed, 374 insertions(+)
+ create mode 100644 hw/net/x4pro_net.c
+ create mode 100644 include/hw/net/x4pro_net.h
+
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 00a9e9d..ebb089e 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -21,6 +21,7 @@ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
+ system_ss.add(when: 'CONFIG_NE2000_ISA', if_true: files('ne2000-isa.c'))
+ system_ss.add(when: 'CONFIG_OPENCORES_ETH', if_true: files('opencores_eth.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('x4pro_net.c'))
+ system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
+ system_ss.add(when: 'CONFIG_MIPSNET', if_true: files('mipsnet.c'))
+ system_ss.add(when: 'CONFIG_XILINX_AXI', if_true: files('xilinx_axienet.c'))
+diff --git a/hw/net/x4pro_net.c b/hw/net/x4pro_net.c
+new file mode 100644
+index 0000000..5b361e0
+--- /dev/null
++++ b/hw/net/x4pro_net.c
+@@ -0,0 +1,318 @@
++/*
++ * Xteink X4 Pro emulator virtual Ethernet NIC (x4pro-net).
++ *
++ * The guest driver is a firmware-side agent (tools/netagent) that uses this
++ * MMIO register FIFO for Ethernet frames. The NIC attaches to a normal QEMU
++ * netdev (-nic user,model=x4pro-net), so slirp supplies DHCP-less static
++ * 10.0.2.x networking, DNS and host TCP forwarding.
++ *
++ * Registers (all 32-bit):
++ *   0x00 ID          read-only 0x584E4554
++ *   0x04 CTRL        bit0 guest network-up acknowledgement, bit1 reset
++ *   0x08 STATUS      bit0 RX frame ready, bit2 link up, bit3 net up,
++ *                    bits 8..15 queued RX frame count
++ *   0x0c RX_LEN      length of the head RX frame
++ *   0x10 RX_DATA     pop next little-endian 32-bit word of the head frame;
++ *                    popping the last word releases the frame
++ *   0x14 RX_DROP     drop the head RX frame
++ *   0x18 TX_LEN      start a TX frame of this many bytes
++ *   0x1c TX_DATA     append up to four little-endian bytes; final word sends
++ *   0x20 MAC_LO      NIC MAC bytes 0..3
++ *   0x24 MAC_HI      NIC MAC bytes 4..5 in bits 15:0
++ *   0x28..0x34       drop/packet counters
++ *
++ * The MMIO window sits over the ESP32-S3 ASSIST_DEBUG block (0x600CE000),
++ * which QEMU does not model; the device is created only when a -nic user
++ * configuration asks for model=x4pro-net.
++ *
++ * x4pro-emu, GPL-2.0-or-later.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/sysbus.h"
++#include "hw/qdev-properties.h"
++#include "hw/net/x4pro_net.h"
++#include "net/net.h"
++#include "qom/object.h"
++
++#define X4PRO_NET_RX_RING 32
++#define X4PRO_NET_MAX_FRAME 2048
++
++typedef struct X4ProNetFrame {
++    uint16_t len;
++    uint8_t data[X4PRO_NET_MAX_FRAME];
++} X4ProNetFrame;
++
++typedef struct X4ProNetState {
++    SysBusDevice parent_obj;
++    NICConf conf;
++    NICState *nic;
++    MemoryRegion mmio;
++
++    uint32_t ctrl;
++    uint32_t rx_head;
++    uint32_t rx_tail;
++    uint32_t rx_count;
++    uint32_t rx_cursor;
++    X4ProNetFrame rx[X4PRO_NET_RX_RING];
++
++    uint8_t tx_buf[X4PRO_NET_MAX_FRAME];
++    uint32_t tx_len;
++    uint32_t tx_pos;
++
++    uint32_t rx_dropped;
++    uint32_t tx_packets;
++    uint32_t rx_packets;
++    uint32_t tx_dropped;
++} X4ProNetState;
++
++#define X4PRO_NET(obj) OBJECT_CHECK(X4ProNetState, (obj), TYPE_X4PRO_NET)
++
++static uint32_t x4pro_net_word(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void x4pro_net_put_word(uint8_t *p, uint32_t v)
++{
++    p[0] = v;
++    p[1] = v >> 8;
++    p[2] = v >> 16;
++    p[3] = v >> 24;
++}
++
++static void x4pro_net_drop_head(X4ProNetState *s)
++{
++    if (!s->rx_count) {
++        return;
++    }
++    s->rx_head = (s->rx_head + 1) % X4PRO_NET_RX_RING;
++    s->rx_count--;
++    s->rx_cursor = 0;
++    if (s->nic) {
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++static bool x4pro_net_can_receive(NetClientState *nc)
++{
++    X4ProNetState *s = qemu_get_nic_opaque(nc);
++    return s->rx_count < X4PRO_NET_RX_RING;
++}
++
++static ssize_t x4pro_net_receive(NetClientState *nc, const uint8_t *buf,
++                                 size_t size)
++{
++    X4ProNetState *s = qemu_get_nic_opaque(nc);
++    X4ProNetFrame *f;
++
++    if (size > X4PRO_NET_MAX_FRAME || s->rx_count >= X4PRO_NET_RX_RING) {
++        s->rx_dropped++;
++        return 0;
++    }
++    f = &s->rx[s->rx_tail];
++    f->len = size;
++    memcpy(f->data, buf, size);
++    s->rx_tail = (s->rx_tail + 1) % X4PRO_NET_RX_RING;
++    s->rx_count++;
++    return size;
++}
++
++static NetClientInfo net_x4pro_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = x4pro_net_can_receive,
++    .receive = x4pro_net_receive,
++};
++
++static void x4pro_net_reset_state(X4ProNetState *s)
++{
++    s->ctrl = 0;
++    s->rx_head = 0;
++    s->rx_tail = 0;
++    s->rx_count = 0;
++    s->rx_cursor = 0;
++    s->tx_len = 0;
++    s->tx_pos = 0;
++    if (s->nic) {
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++static uint64_t x4pro_net_read(void *opaque, hwaddr addr, unsigned size)
++{
++    X4ProNetState *s = opaque;
++    X4ProNetFrame *f;
++    uint32_t v = 0;
++    unsigned i;
++
++    switch (addr) {
++    case X4PRO_NET_REG_ID:
++        return X4PRO_NET_ID;
++    case X4PRO_NET_REG_CTRL:
++        return s->ctrl;
++    case X4PRO_NET_REG_STATUS:
++        v = X4PRO_NET_STATUS_LINK_UP;
++        if (s->ctrl & X4PRO_NET_CTRL_UP) {
++            v |= X4PRO_NET_STATUS_NET_UP;
++        }
++        if (s->rx_count) {
++            v |= X4PRO_NET_STATUS_RX_READY;
++        }
++        v |= (s->rx_count & 0xff) << X4PRO_NET_STATUS_RX_COUNT_SHIFT;
++        return v;
++    case X4PRO_NET_REG_RX_LEN:
++        if (!s->rx_count) {
++            return 0;
++        }
++        return s->rx[s->rx_head].len;
++    case X4PRO_NET_REG_RX_DATA:
++        if (!s->rx_count) {
++            return 0;
++        }
++        f = &s->rx[s->rx_head];
++        for (i = 0; i < 4; i++) {
++            uint32_t off = s->rx_cursor + i;
++            uint32_t byte = off < f->len ? f->data[off] : 0;
++            v |= byte << (8 * i);
++        }
++        s->rx_cursor += 4;
++        if (s->rx_cursor >= f->len) {
++            s->rx_packets++;
++            x4pro_net_drop_head(s);
++        }
++        return v;
++    case X4PRO_NET_REG_MAC_LO:
++        return x4pro_net_word(s->conf.macaddr.a);
++    case X4PRO_NET_REG_MAC_HI:
++        return (uint32_t)s->conf.macaddr.a[4] |
++               ((uint32_t)s->conf.macaddr.a[5] << 8);
++    case X4PRO_NET_REG_RX_DROPPED:
++        return s->rx_dropped;
++    case X4PRO_NET_REG_TX_PACKETS:
++        return s->tx_packets;
++    case X4PRO_NET_REG_RX_PACKETS:
++        return s->rx_packets;
++    case X4PRO_NET_REG_TX_DROPPED:
++        return s->tx_dropped;
++    default:
++        return 0;
++    }
++}
++
++static void x4pro_net_write(void *opaque, hwaddr addr, uint64_t value,
++                            unsigned size)
++{
++    X4ProNetState *s = opaque;
++    uint32_t v = value;
++
++    switch (addr) {
++    case X4PRO_NET_REG_CTRL:
++        if (v & X4PRO_NET_CTRL_RESET) {
++            x4pro_net_reset_state(s);
++        } else {
++            s->ctrl = v & ~X4PRO_NET_CTRL_RESET;
++        }
++        break;
++    case X4PRO_NET_REG_RX_DROP:
++        x4pro_net_drop_head(s);
++        break;
++    case X4PRO_NET_REG_TX_LEN:
++        if (v == 0 || v > X4PRO_NET_MAX_FRAME) {
++            s->tx_len = 0;
++            s->tx_pos = 0;
++        } else {
++            s->tx_len = v;
++            s->tx_pos = 0;
++        }
++        break;
++    case X4PRO_NET_REG_TX_DATA: {
++        uint32_t n;
++        uint8_t bytes[4];
++
++        if (!s->tx_len) {
++            s->tx_dropped++;
++            break;
++        }
++        n = s->tx_len - s->tx_pos;
++        if (n > 4) {
++            n = 4;
++        }
++        x4pro_net_put_word(bytes, v);
++        memcpy(s->tx_buf + s->tx_pos, bytes, n);
++        s->tx_pos += n;
++        if (s->tx_pos >= s->tx_len) {
++            if (s->nic) {
++                qemu_send_packet(qemu_get_queue(s->nic), s->tx_buf, s->tx_len);
++            }
++            s->tx_packets++;
++            s->tx_len = 0;
++            s->tx_pos = 0;
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps x4pro_net_ops = {
++    .read = x4pro_net_read,
++    .write = x4pro_net_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void x4pro_net_realize(DeviceState *dev, Error **errp)
++{
++    X4ProNetState *s = X4PRO_NET(dev);
++
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++
++    memory_region_init_io(&s->mmio, OBJECT(dev), &x4pro_net_ops, s,
++                          TYPE_X4PRO_NET, X4PRO_NET_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++
++    s->nic = qemu_new_nic(&net_x4pro_net_info, &s->conf,
++                          object_get_typename(OBJECT(dev)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static void x4pro_net_reset(DeviceState *dev)
++{
++    x4pro_net_reset_state(X4PRO_NET(dev));
++}
++
++static Property x4pro_net_properties[] = {
++    DEFINE_NIC_PROPERTIES(X4ProNetState, conf),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void x4pro_net_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = x4pro_net_realize;
++    dc->desc = "Xteink X4 Pro emulator virtual NIC";
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    device_class_set_legacy_reset(dc, x4pro_net_reset);
++    device_class_set_props(dc, x4pro_net_properties);
++}
++
++static const TypeInfo x4pro_net_info = {
++    .name = TYPE_X4PRO_NET,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(X4ProNetState),
++    .class_init = x4pro_net_class_init,
++};
++
++static void x4pro_net_register_types(void)
++{
++    type_register_static(&x4pro_net_info);
++}
++
++type_init(x4pro_net_register_types);
+diff --git a/hw/xtensa/xteink_x4pro.c b/hw/xtensa/xteink_x4pro.c
+index 97417f7..d01f1f9 100644
+--- a/hw/xtensa/xteink_x4pro.c
++++ b/hw/xtensa/xteink_x4pro.c
+@@ -36,6 +36,8 @@
+ #include "hw/misc/x4pro_rtcio.h"
+ #include "hw/misc/esp32s3_usb_otg.h"
+ #include "hw/misc/x4pro_hotlog.h"
++#include "hw/net/x4pro_net.h"
++#include "net/net.h"
+ #include "qapi/qmp/qjson.h"
+ #include "qapi/qmp/qdict.h"
+ #include "qapi/qmp/qlist.h"
+@@ -552,6 +554,17 @@ static void x4pro_machine_init(MachineState *machine)
+         exit(1);
+     }
+ 
++    /* Opt-in emulator NIC: -nic user,model=x4pro-net. */
++    {
++        DeviceState *net = qemu_create_nic_device(TYPE_X4PRO_NET, false, NULL);
++        if (net) {
++            object_property_add_child(OBJECT(machine), "x4pro-net", OBJECT(net));
++            sysbus_realize_and_unref(SYS_BUS_DEVICE(net), &error_fatal);
++            MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(net), 0);
++            memory_region_add_subregion_overlap(sys_mem, X4PRO_NET_BASE, mr, 2);
++        }
++    }
++
+     ESP32S3UsjState *usj_state;
+     /* USB Serial/JTAG console, shadowing the SoC's stub at the same base. */
+     {
+diff --git a/include/hw/net/x4pro_net.h b/include/hw/net/x4pro_net.h
+new file mode 100644
+index 0000000..803b654
+--- /dev/null
++++ b/include/hw/net/x4pro_net.h
+@@ -0,0 +1,42 @@
++/*
++ * Xteink X4 Pro emulator virtual Ethernet NIC (x4pro-net).
++ *
++ * A simple register FIFO NIC for the emulator-only firmware network agent.
++ * Opt-in: created only when a QEMU NIC configuration names model=x4pro-net.
++ */
++#ifndef HW_NET_X4PRO_NET_H
++#define HW_NET_X4PRO_NET_H
++
++#define TYPE_X4PRO_NET "x4pro-net"
++
++#define X4PRO_NET_BASE 0x600CE000
++#define X4PRO_NET_SIZE 0x100
++
++#define X4PRO_NET_ID 0x584E4554u /* "XNET" */
++
++enum {
++    X4PRO_NET_REG_ID = 0x00,
++    X4PRO_NET_REG_CTRL = 0x04,
++    X4PRO_NET_REG_STATUS = 0x08,
++    X4PRO_NET_REG_RX_LEN = 0x0c,
++    X4PRO_NET_REG_RX_DATA = 0x10,
++    X4PRO_NET_REG_RX_DROP = 0x14,
++    X4PRO_NET_REG_TX_LEN = 0x18,
++    X4PRO_NET_REG_TX_DATA = 0x1c,
++    X4PRO_NET_REG_MAC_LO = 0x20,
++    X4PRO_NET_REG_MAC_HI = 0x24,
++    X4PRO_NET_REG_RX_DROPPED = 0x28,
++    X4PRO_NET_REG_TX_PACKETS = 0x2c,
++    X4PRO_NET_REG_RX_PACKETS = 0x30,
++    X4PRO_NET_REG_TX_DROPPED = 0x34,
++};
++
++#define X4PRO_NET_CTRL_UP (1u << 0)
++#define X4PRO_NET_CTRL_RESET (1u << 1)
++
++#define X4PRO_NET_STATUS_RX_READY (1u << 0)
++#define X4PRO_NET_STATUS_LINK_UP (1u << 2)
++#define X4PRO_NET_STATUS_NET_UP (1u << 3)
++#define X4PRO_NET_STATUS_RX_COUNT_SHIFT 8
++
++#endif
+-- 
+2.47.3
+

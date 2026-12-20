@@ -210,11 +210,13 @@ def cmd_run(a):
             cmd += ['-global', f'driver=x4pro.epd,property={k},value={v}']
     if a.trace_i2c:
         cmd += ['-global', f'driver=esp32s3.i2c,property=trace-i2c,value={os.path.abspath(a.trace_i2c)}']
+    if a.net:
+        cmd += ['-nic', 'user,model=x4pro-net']
     cmd += a.extra
     with open(os.path.join(d, 'run.json'), 'w') as f:
         json.dump({'cmd': cmd, 'started': time.time(), 'flash': flash, 'sd': a.sd, 'rtc_offset_s': rtc_offset,
                    'boot_hold_power_ms': a.boot_hold_power,
-                   'boot_hold_until_preflight': until_preflight}, f, indent=1)
+                   'boot_hold_until_preflight': until_preflight, 'net': a.net}, f, indent=1)
     if a.dry_run:
         out.line(' '.join(shlex.quote(c) for c in cmd))
         out.set(name=a.name, dry_run=True, cmd=cmd, boot_hold_power_ms=a.boot_hold_power)

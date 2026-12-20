@@ -44,7 +44,8 @@ def _sargs(*parts):
 def emu_run(flash: str, name: str = 'dev0', sd: str | None = None, fast_epd: bool = True,
             panel: str | None = None, trace_epd: bool = False, trace_i2c: bool = False,
             gdb: bool = False, icount: int | None = None, efuse: str | None = None,
-            boot_hold_power: int | None = None, deterministic: bool = False) -> str:
+            boot_hold_power: int | None = None, deterministic: bool = False,
+            net: bool = False) -> str:
     """Start an emulator instance from a 16 MB flash image (see build_flash_image). fast_epd makes
     panel refreshes take 2 ms instead of the device's 40/1326/483 ms. panel: ssd1677|uc8179|uc8279
     (default uc8279, the desk unit). Traces land in .x4emu/<name>/{epd,i2c}.jsonl. boot_hold_power
@@ -52,7 +53,8 @@ def emu_run(flash: str, name: str = 'dev0', sd: str | None = None, fast_epd: boo
     boot-preflight accepts a cold boot instead of deep-sleeping; -1 holds it until the preflight has
     printed its decision (at most 3000 ms: the CLI's bare `--boot-hold-power`). deterministic
     makes guest time follow the instruction count and pins the RTC, so a `emu_record`ed script
-    replays onto the same pixels."""
+    replays onto the same pixels. net attaches QEMU user-mode networking to x4pro-net (the flash
+    image must be patched with tools/netpatch.py; docs/x4emu.md)."""
     args = ['run', '--flash', flash]
     if sd: args += ['--sd', sd]
     if fast_epd: args += ['--fast-epd']
@@ -64,6 +66,7 @@ def emu_run(flash: str, name: str = 'dev0', sd: str | None = None, fast_epd: boo
     if efuse: args += ['--efuse', efuse]
     if boot_hold_power is not None: args += _sargs('--boot-hold-power', boot_hold_power)
     if deterministic: args += ['--deterministic']
+    if net: args += ['--net']
     return api.run_text(args, name=name)
 
 @server.tool()

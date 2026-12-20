@@ -45,6 +45,7 @@ Every tool's module docstring (`--help`) is its manual; the page named here has 
 | tool | what it does | see |
 |---|---|---|
 | `x4emu` (shim), `x4emu_mcp.py` | the emulator CLI and its MCP server | [x4emu.md](x4emu.md) |
+| `netpatch.py` (+ `netagent/`) | install the opt-in lwIP Ethernet agent into an XTOS Licorice 26121904 image copy for `x4emu run --net` | [x4emu.md](x4emu.md), [hardware.md](hardware.md) |
 | `mkflash.py`, `mksd.py`, `mkefuse.py` | a 16 MB flash image (from a build or a raw dump), a FAT32 card image, the efuse file | [x4emu.md](x4emu.md) |
 | `device.py` | the desk reader: backup, slots, console, the guarded slot writers | `../CLAUDE.md`, "The real device" |
 | `nvsedit.py` | read and edit NVS in a flash image; `redact` removes every stored credential (WiFi, Licorice's passcode digest, Bluetooth and DRM keys, its `/radio` store, rebuilt with only its flags) | [stock-licorice.md](stock-licorice.md), [hardware.md](hardware.md) |
